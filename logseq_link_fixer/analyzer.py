@@ -6,13 +6,15 @@ from dotenv import load_dotenv
 
 from .models import (
     PageAnalysis, 
+    PartialPageAnalysis,
     LinkCorrection, 
     LinkStatus,
     ConsolidationPlan,
     PageConsolidation,
     ConsolidationAction,
     LanguageNormalization,
-    LanguageCode
+    LanguageCode,
+    PageInfo
 )
 
 
@@ -26,14 +28,19 @@ class LLMAnalyzer:
         
         self.client = OpenAI(
             api_key=self.api_key,
-            base_url="https://api.z.ai/api/paas/v4/"
+            base_url="https://api.z.ai/api/coding/paas/v4"
         )
         self.analyzer = instructor.from_openai(self.client)
         
-    def analyze_page_links(self, page_filename: str, page_content: str, 
+    def analyze_page_links(self, page_info: PageInfo, page_content: str, 
                         wikilinks: List[str], available_pages: List[str]) -> PageAnalysis:
         links_text = "\n".join(f"- {link}" for link in wikilinks)
         pages_text = "\n".join(f"- {page}" for page in available_pages)
+        
+        wikilinks_with_line_numbers = []
+        for link in page_info.wikilinks:
+            wikilinks_with_line_numbers.append(f"- {link.link_text} (line {link.line_number})")
+        wikilinks_detailed = "\n".join(wikilinks_with_line_numbers)
         
         system_prompt = """You are an expert at analyzing Logseq wikis and markdown documentation. 
 Analyze the page content and identify issues with wikilinks.
@@ -44,11 +51,20 @@ Your task is to:
 3. Suggest corrections for problematic links
 4. Note any issues or improvements needed
 
-Return a structured analysis with corrections and suggestions."""
+For each link correction, you MUST include:
+- original_link: The full Wikilink object with link_text, target_page, display_text, line_number, and context
+- suggested_target: The corrected page name (or null if no fix needed)
+- action: One of 'keep', 'fix', 'remove', 'merge'
+- reason: Explanation for this correction
+- status: One of 'valid', 'broken', 'redirect', 'duplicate', 'should_merge'
+
+IMPORTANT: When creating original_link Wikilink objects, you MUST include line_number as an integer (not null). Use the line numbers provided in the input.
+
+Return the following fields: link_corrections, issues, suggestions."""
         
         user_prompt = f"""Analyze the following page for wikilink issues:
 
-Page Filename: {page_filename}
+Page Filename: {page_info.filename}
 
 Available Pages:
 {pages_text}
@@ -56,22 +72,36 @@ Available Pages:
 Page Content:
 {page_content[:3000]}
 
-Wikilinks Found:
-{links_text}
+Wikilinks Found (with line numbers):
+{wikilinks_detailed}
 
 Provide a detailed analysis of link issues and corrections."""
 
-        response = self.analyzer.chat.completions.create(
-            model="glm-4.7",
-            response_model=PageAnalysis,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=0.3
-        )
-        
-        return response
+        try:
+            partial_response = self.analyzer.chat.completions.create(
+                model="glm-4.7",
+                response_model=PartialPageAnalysis,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                temperature=0.3
+            )
+            
+            return PageAnalysis(
+                page=page_info,
+                link_corrections=partial_response.link_corrections,
+                issues=partial_response.issues,
+                suggestions=partial_response.suggestions
+            )
+        except Exception as e:
+            print(f"LLM parsing error: {e}")
+            return PageAnalysis(
+                page=page_info,
+                link_corrections=[],
+                issues=[f"Analysis failed: {str(e)}"],
+                suggestions=[]
+            )
 
     def analyze_consolidation(self, pages_info: List[dict]) -> ConsolidationPlan:
         pages_summary = "\n\n".join([
@@ -129,6 +159,14 @@ Provide a consolidation plan that:
             LanguageCode.OTHER: "Unknown"
         }
         
+        if not text.strip() or len(text.strip()) < 5:
+            return LanguageNormalization(
+                original_language=source_language,
+                normalized_text=text,
+                terminology_changes=[],
+                confidence=1.0
+            )
+        
         system_prompt = """You are an expert translator specializing in European Spanish (Spain).
 Normalize the provided text to proper Spanish (Spain).
 
@@ -145,7 +183,13 @@ Examples:
 - Use "coger" instead of "tomar" (when appropriate)
 - Use Spain's spelling conventions (e.g., "dirección" not "dirección")
 
-Return structured output with the normalized text and terminology changes."""
+IMPORTANT: You MUST return all required fields:
+- original_language: One of 'es', 'en', 'fr', 'de', 'it', 'pt', or 'other'
+- normalized_text: The translated/normalized text
+- confidence: A number between 0.0 and 1.0
+- terminology_changes: A list of tuples showing (original_term, normalized_term) for each change made
+
+If the text is empty or contains no actual content (just punctuation), return it as-is with confidence 1.0."""
         
         user_prompt = f"""Normalize the following text from {language_names.get(source_language, 'unknown')} 
 to European Spanish (Spain):
@@ -155,17 +199,25 @@ Original Text:
 
 Provide the normalized Spanish version and list any terminology changes."""
 
-        response = self.analyzer.chat.completions.create(
-            model="glm-4.7",
-            response_model=LanguageNormalization,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=0.2
-        )
-        
-        return response
+        try:
+            response = self.analyzer.chat.completions.create(
+                model="glm-4.7",
+                response_model=LanguageNormalization,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                temperature=0.2
+            )
+            
+            return response
+        except Exception as e:
+            return LanguageNormalization(
+                original_language=source_language,
+                normalized_text=text,
+                terminology_changes=[],
+                confidence=0.0
+            )
 
     def analyze_batch(self, pages: List[dict], available_pages: List[str]) -> dict:
         analyses = []
