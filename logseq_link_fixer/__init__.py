@@ -3,6 +3,7 @@ from .parser import MarkdownParser
 from .analyzer import LLMAnalyzer
 from .filesystem import FilesystemManager
 from .backup import BackupManager
+from .state_manager import StateManager
 
 __all__ = [
     'models',
@@ -10,4 +11,5 @@ __all__ = [
     'LLMAnalyzer',
     'FilesystemManager',
     'BackupManager',
+    'StateManager',
 ]

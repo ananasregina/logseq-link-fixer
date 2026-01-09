@@ -136,10 +136,14 @@ class ProcessingState(BaseModel):
                 return file
         return None
     
-    def is_file_completed(self, filename: str, required_operations: List[str]) -> bool:
+    def is_file_completed_for_operation(self, filename: str, operation: str) -> bool:
         file_status = self.get_file_status(filename)
         if not file_status:
             return False
         if file_status.status == FileOperationStatus.FAILED:
             return False
-        return all(op in file_status.last_operation or file_status.status in [FileOperationStatus.LINKS_CORRECTED, FileOperationStatus.NORMALIZED, FileOperationStatus.SKIPPED] for op in required_operations)
+        if operation == "analyze_links":
+            return file_status.status in [FileOperationStatus.ANALYZED, FileOperationStatus.LINKS_CORRECTED, FileOperationStatus.NORMALIZED, FileOperationStatus.SKIPPED]
+        if operation == "normalize_language":
+            return file_status.status in [FileOperationStatus.NORMALIZED, FileOperationStatus.SKIPPED]
+        return False

@@ -32,6 +32,43 @@ class LLMAnalyzer:
         )
         self.analyzer = instructor.from_openai(self.client)
         
+    def _call_llm_with_retry(self, response_model, messages, temperature, max_retries=1):
+        """
+        Make LLM call with retry logic for validation errors.
+        
+        Retries once (by default) if LLM produces invalid structured output.
+        Non-validation errors (network, auth) are raised immediately.
+        
+        Args:
+            response_model: Pydantic model for structured output
+            messages: Chat messages for the LLM
+            temperature: Temperature for generation
+            max_retries: Number of retries after initial attempt (default 1)
+        
+        Returns:
+            Validated response model instance
+        
+        Raises:
+            Exception: If all retries fail or non-retryable error occurs
+        """
+        for attempt in range(max_retries + 1):
+            try:
+                return self.analyzer.chat.completions.create(
+                    model="glm-4.5-air",
+                    response_model=response_model,
+                    messages=messages,
+                    temperature=temperature
+                )
+            except Exception as e:
+                # Only retry on validation errors (LLM produced bad output)
+                if ("validation error" in str(e).lower() and 
+                    attempt < max_retries):
+                    print(f"LLM validation error on attempt {attempt + 1}/{max_retries + 1}, retrying...: {str(e)[:150]}")
+                    continue
+                else:
+                    # Don't retry on network/auth errors or after max retries
+                    raise
+    
     def analyze_page_links(self, page_info: PageInfo, page_content: str, 
                         wikilinks: List[str], available_pages: List[str]) -> PageAnalysis:
         links_text = "\n".join(f"- {link}" for link in wikilinks)
@@ -48,19 +85,32 @@ Analyze the page content and identify issues with wikilinks.
 Your task is to:
 1. Check if wikilinks point to existing pages
 2. Identify broken or incorrect links
-3. Suggest corrections for problematic links
+3. Suggest corrections ONLY for problematic links that need changes
 4. Note any issues or improvements needed
+
+IMPORTANT - When to return link_corrections:
+- ONLY return corrections for links that actually NEED to be changed
+- Do NOT return 'keep' corrections for valid links - skip them entirely
+- Only include corrections with action: 'fix', 'remove', or 'merge'
+- If there are NO problematic links, return an EMPTY array: "link_corrections": []
+- NEVER include null values in the link_corrections array
 
 For each link correction, you MUST include:
 - original_link: The full Wikilink object with link_text, target_page, display_text, line_number, and context
-- suggested_target: The corrected page name (or null if no fix needed)
-- action: One of 'keep', 'fix', 'remove', 'merge'
+- suggested_target: The corrected page name (REQUIRED for 'fix' and 'merge' actions, null for 'remove')
+- action: One of 'fix', 'remove', 'merge' (NEVER 'keep')
 - reason: Explanation for this correction
 - status: One of 'valid', 'broken', 'redirect', 'duplicate', 'should_merge'
 
 IMPORTANT: When creating original_link Wikilink objects, you MUST include line_number as an integer (not null). Use the line numbers provided in the input.
 
-Return the following fields: link_corrections, issues, suggestions."""
+Return the following fields: link_corrections, issues, suggestions.
+
+CRITICAL JSON FORMAT REQUIREMENTS:
+- link_corrections MUST be a JSON array (even if empty)
+- Empty array format: "link_corrections": []
+- NEVER pass null values inside the array
+- If no corrections needed: {"link_corrections": [], "issues": [...], "suggestions": [...]}"""
         
         user_prompt = f"""Analyze the following page for wikilink issues:
 
@@ -78,8 +128,7 @@ Wikilinks Found (with line numbers):
 Provide a detailed analysis of link issues and corrections."""
 
         try:
-            partial_response = self.analyzer.chat.completions.create(
-                model="glm-4.7",
+            partial_response = self._call_llm_with_retry(
                 response_model=PartialPageAnalysis,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -88,11 +137,14 @@ Provide a detailed analysis of link issues and corrections."""
                 temperature=0.3
             )
             
+            # Filter out any None values that might have slipped through
+            filtered_corrections = [c for c in partial_response.link_corrections if c is not None]
+            
             return PageAnalysis(
                 page=page_info,
-                link_corrections=partial_response.link_corrections,
-                issues=partial_response.issues,
-                suggestions=partial_response.suggestions
+                link_corrections=filtered_corrections,
+                issues=partial_response.issues or [],
+                suggestions=partial_response.suggestions or []
             )
         except Exception as e:
             print(f"LLM parsing error: {e}")
@@ -136,8 +188,7 @@ Provide a consolidation plan that:
 - Renames for clarity
 - Normalizes all content to Spanish (Spain)"""
 
-        response = self.analyzer.chat.completions.create(
-            model="glm-4.7",
+        response = self._call_llm_with_retry(
             response_model=ConsolidationPlan,
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -200,8 +251,7 @@ Original Text:
 Provide the normalized Spanish version and list any terminology changes."""
 
         try:
-            response = self.analyzer.chat.completions.create(
-                model="glm-4.7",
+            response = self._call_llm_with_retry(
                 response_model=LanguageNormalization,
                 messages=[
                     {"role": "system", "content": system_prompt},

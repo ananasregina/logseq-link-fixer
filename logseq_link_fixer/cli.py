@@ -8,6 +8,8 @@ from logseq_link_fixer.parser import MarkdownParser
 from logseq_link_fixer.analyzer import LLMAnalyzer
 from logseq_link_fixer.filesystem import FilesystemManager
 from logseq_link_fixer.backup import BackupManager
+from logseq_link_fixer.state_manager import StateManager
+from logseq_link_fixer.models import FileOperationStatus, ProcessedFile
 
 app = typer.Typer(
     help="AI-powered Logseq link fixer using Z.AI GLM 4.7"
@@ -27,11 +29,17 @@ def analyze(
         "-d",
         help="Show changes without applying them"
     ),
+    resume: bool = typer.Option(
+        False,
+        "--resume",
+        "-r",
+        help="Resume from a previous interrupted run"
+    ),
     backup: bool = typer.Option(
         True,
         "--backup/--no-backup",
         "-b/-B",
-        help="Create backup before applying changes"
+        help="Create backup before applying changes (skipped on resume)"
     ),
     analyze_links: bool = typer.Option(
         True,
@@ -58,42 +66,115 @@ def analyze(
 ):
     load_dotenv()
     
-    if dry_run:
-        typer.secho("Running in DRY RUN mode - no changes will be made", fg="blue")
+    state_manager = StateManager(wiki_path)
+    operations = []
     
-    if backup and not dry_run:
-        typer.secho("Creating backup...", fg="yellow")
+    if resume:
+        if not state_manager.state_exists():
+            typer.echo("No previous state found to resume from")
+            raise typer.Exit(1)
+        
+        previous_state = state_manager.load_state()
+        if not previous_state:
+            typer.echo("Failed to load previous state")
+            raise typer.Exit(1)
+        
+        if dry_run and not previous_state.dry_run:
+            typer.echo("Cannot resume a non-dry-run session with --dry-run")
+            raise typer.Exit(1)
+        
+        if not dry_run and previous_state.dry_run:
+            typer.echo("Cannot resume a dry-run session without --dry-run")
+            raise typer.Exit(1)
+        
+        typer.echo(f"Resuming from previous run...")
+        typer.echo(f"  Started: {previous_state.timestamp}")
+        typer.echo(f"  Operations: {', '.join(previous_state.operations)}")
+        progress = state_manager.get_progress_summary()
+        typer.echo(f"  Progress: {progress['completed']}/{progress['total_files']} files completed")
+        if progress['failed'] > 0:
+            typer.echo(f"  Failed: {progress['failed']} files")
+        
+        dry_run = previous_state.dry_run
+        analyze_links = "analyze_links" in previous_state.operations
+        consolidate = "consolidate" in previous_state.operations
+        normalize_language = "normalize_language" in previous_state.operations
+        operations = previous_state.operations
+        
+        backup = False
+    else:
+        if state_manager.state_exists():
+            typer.echo("Previous state file found")
+            typer.echo("  Use --resume to continue from where you left off")
+            typer.echo("  Or remove .logseq-fixer-state.json to start fresh")
+            raise typer.Exit(1)
+        
+        if analyze_links:
+            operations.append("analyze_links")
+        if consolidate:
+            operations.append("consolidate")
+        if normalize_language:
+            operations.append("normalize_language")
+    
+    if dry_run:
+        typer.echo("Running in DRY RUN mode - no changes will be made")
+    
+    if backup and not dry_run and not resume:
+        typer.echo("Creating backup...")
         backup_manager = BackupManager(wiki_path)
         try:
             backup_path = backup_manager.create_backup()
-            typer.secho(f"✓ Backup created at: {backup_path}", fg="green")
+            typer.echo(f"Backup created at: {backup_path}")
         except Exception as e:
-            typer.secho(f"✗ Backup failed: {e}", fg="red")
+            typer.echo(f"Backup failed: {e}")
             raise typer.Exit(1)
     
     try:
         analyzer = LLMAnalyzer(api_key=api_key)
     except ValueError as e:
-        typer.secho(f"✗ {e}", fg="red")
-        typer.secho("Set ZAI_API_KEY environment variable or use --api-key option", fg="yellow")
+        typer.echo(f"{e}")
+        typer.echo("Set ZAI_API_KEY environment variable or use --api-key option")
         raise typer.Exit(1)
     
     parser = MarkdownParser()
     fs_manager = FilesystemManager(dry_run=dry_run)
     
-    typer.secho(f"\nAnalyzing wiki at: {wiki_path}", fg="cyan")
-    typer.secho("=" * 60)
+    typer.echo(f"\nAnalyzing wiki at: {wiki_path}")
+    typer.echo("=" * 60)
     
     pages_info = parser.extract_all_pages(wiki_path)
     available_pages = [p.filename for p in pages_info]
     
-    typer.secho(f"Found {len(pages_info)} markdown files", fg="green")
+    if not resume:
+        state_manager.create_state(
+            dry_run=dry_run,
+            operations=operations,
+            total_files=len(pages_info)
+        )
     
-    if analyze_links:
-        typer.secho("\nAnalyzing wikilinks...", fg="cyan")
+    typer.echo(f"Found {len(pages_info)} markdown files")
+    
+    def handle_error(error_msg: str, filename: str, operation: str):
+        typer.echo(f"    Error: {error_msg}")
+        state_manager.update_file_status(
+            filename=filename,
+            status=FileOperationStatus.FAILED,
+            last_operation=operation,
+            error=error_msg
+        )
+        raise typer.Exit(1)
+    
+    if analyze_links and "analyze_links" not in state_manager.state.completed_operations:
+        typer.echo("\nAnalyzing wikilinks...")
+        state_manager.set_current_operation("analyze_links")
         
-        for i, page in enumerate(pages_info, 1):
-            typer.secho(f"  [{i}/{len(pages_info)}] Analyzing {page.filename}...")
+        pending_files = state_manager.get_pending_files([p.filename for p in pages_info], "analyze_links")
+        typer.echo(f"Processing {len(pending_files)} pending files...")
+        
+        for i, filename in enumerate(pending_files, 1):
+            page = next(p for p in pages_info if p.filename == filename)
+            
+            typer.echo(f"  [{i}/{len(pending_files)}] Analyzing {page.filename}...")
             
             wikilinks_text = [link.link_text for link in page.wikilinks]
             
@@ -111,19 +192,39 @@ def analyze(
                     )
                     
                     corrections = analysis.link_corrections
+                    changes_count = len(corrections)
+                    
                     if corrections:
-                        typer.secho(f"    Found {len(corrections)} issue(s)", fg="yellow")
+                        typer.echo(f"    Found {changes_count} issue(s)")
                         fs_manager.apply_link_corrections(
                             wiki_path / page.filename,
                             corrections
                         )
+                    
+                    state_manager.update_file_status(
+                        filename=page.filename,
+                        status=FileOperationStatus.LINKS_CORRECTED,
+                        last_operation="analyze_links",
+                        changes_made=changes_count
+                    )
+                    typer.echo("    Completed")
+                    
                 except Exception as e:
-                    typer.secho(f"    Error analyzing {page.filename}: {e}", fg="red")
+                    handle_error(str(e), page.filename, "analyze_links")
             else:
-                typer.secho(f"    No wikilinks found")
+                state_manager.update_file_status(
+                    filename=page.filename,
+                    status=FileOperationStatus.SKIPPED,
+                    last_operation="analyze_links"
+                )
+                typer.echo("    No wikilinks found")
+        
+        state_manager.mark_operation_complete("analyze_links")
+        state_manager.set_current_operation(None)
     
-    if consolidate:
-        typer.secho("\nAnalyzing consolidation opportunities...", fg="cyan")
+    if consolidate and "consolidate" not in state_manager.state.completed_operations:
+        typer.echo("\nAnalyzing consolidation opportunities...")
+        state_manager.set_current_operation("consolidate")
         
         pages_data = []
         for page in pages_info:
@@ -139,60 +240,124 @@ def analyze(
         try:
             consolidation = analyzer.analyze_consolidation(pages_data)
             
-            typer.secho(f"\nConsolidation Plan:", fg="cyan")
-            typer.secho(f"  Summary: {consolidation.summary}")
-            typer.secho(f"  Estimated Risk: {consolidation.estimated_risk}")
-            typer.secho(f"  Pages to analyze: {len(consolidation.pages_to_consolidate)}")
+            typer.echo(f"\nConsolidation Plan:")
+            typer.echo(f"  Summary: {consolidation.summary}")
+            typer.echo(f"  Estimated Risk: {consolidation.estimated_risk}")
+            typer.echo(f"  Pages to analyze: {len(consolidation.pages_to_consolidate)}")
             
+            changes_made = 0
             if not dry_run:
                 for page_consolidation in consolidation.pages_to_consolidate:
                     page_path = wiki_path / page_consolidation.page_filename
                     
-                    if page_consolidation.action == "merge_into" and page_consolidation.merge_target:
-                        typer.secho(f"  Merging {page_consolidation.page_filename} into {page_consolidation.merge_target}")
-                    elif page_consolidation.action == "delete":
-                        typer.secho(f"  Deleting {page_consolidation.page_filename}")
-                    elif page_consolidation.action == "rename" and page_consolidation.new_name:
-                        old_path = page_path
-                        new_path = wiki_path / page_consolidation.new_name
-                        fs_manager.rename_page(old_path, new_path)
-                        typer.secho(f"  Renaming {page_consolidation.page_filename} to {page_consolidation.new_name}")
+                    try:
+                        if page_consolidation.action == "merge_into" and page_consolidation.merge_target:
+                            typer.echo(f"  Merging {page_consolidation.page_filename} into {page_consolidation.merge_target}")
+                            if page_path.exists():
+                                source_content = page_path.read_text(encoding='utf-8')
+                                target_path = wiki_path / page_consolidation.merge_target
+                                if target_path.exists():
+                                    target_content = target_path.read_text(encoding='utf-8')
+                                    merged = source_content + "\n\n---\n\n" + target_content
+                                    fs_manager.update_page_content(target_path, merged)
+                                    fs_manager.delete_page(page_path)
+                                    changes_made += 1
+                            else:
+                                typer.echo(f"    Warning: Source file does not exist, skipping: {page_path}")
+                                
+                        elif page_consolidation.action == "delete":
+                            typer.echo(f"  Deleting {page_consolidation.page_filename}")
+                            if page_path.exists():
+                                fs_manager.delete_page(page_path)
+                                changes_made += 1
+                            else:
+                                typer.echo(f"    Warning: File does not exist, skipping: {page_path}")
+                                
+                        elif page_consolidation.action == "rename" and page_consolidation.new_name:
+                            old_path = page_path
+                            new_path = wiki_path / page_consolidation.new_name
+                            if fs_manager.rename_page(old_path, new_path):
+                                typer.echo(f"  Renaming {page_consolidation.page_filename} to {page_consolidation.new_name}")
+                                changes_made += 1
+                                
+                    except Exception as e:
+                        typer.echo(f"  Error processing {page_consolidation.page_filename}: {e}")
+                        continue
+            
+            state_manager.mark_operation_complete("consolidate")
+            state_manager.set_current_operation(None)
             
         except Exception as e:
-            typer.secho(f"Error analyzing consolidation: {e}", fg="red")
+            typer.echo(f"Error analyzing consolidation: {e}")
+            handle_error(str(e), "consolidation_batch", "consolidate")
     
-    if normalize_language:
-        typer.secho("\nNormalizing languages to Spanish (Spain)...", fg="cyan")
+    if normalize_language and "normalize_language" not in state_manager.state.completed_operations:
+        typer.echo("\nNormalizing languages to Spanish (Spain)...")
+        state_manager.set_current_operation("normalize_language")
         
-        for i, page in enumerate(pages_info, 1):
+        pending_files = state_manager.get_pending_files([p.filename for p in pages_info], "normalize_language")
+        typer.echo(f"Processing {len(pending_files)} pending files...")
+        
+        for i, filename in enumerate(pending_files, 1):
+            page = next(p for p in pages_info if p.filename == filename)
+            
             if page.language.value != "es":
-                typer.secho(f"  [{i}/{len(pages_info)}] Normalizing {page.filename} ({page.language.value} -> es)...")
+                typer.echo(f"  [{i}/{len(pending_files)}] Normalizing {page.filename} ({page.language.value} -> es)...")
+                
+                file_path = wiki_path / page.filename
+                
+                if not file_path.exists():
+                    typer.echo(f"    Warning: File does not exist, skipping: {file_path}")
+                    state_manager.update_file_status(
+                        filename=page.filename,
+                        status=FileOperationStatus.FAILED,
+                        last_operation="normalize_language"
+                    )
+                    continue
                 
                 try:
-                    with open(wiki_path / page.filename, 'r', encoding='utf-8') as f:
+                    with open(file_path, 'r', encoding='utf-8') as f:
                         content = f.read()
                     
                     normalization = analyzer.normalize_to_spanish(content, page.language)
                     
                     if not dry_run:
                         fs_manager.update_page_content(
-                            wiki_path / page.filename,
+                            file_path,
                             normalization.normalized_text
                         )
-                        typer.secho(f"    Normalized successfully", fg="green")
+                        typer.echo(f"    Normalized successfully")
+                    
+                    state_manager.update_file_status(
+                        filename=page.filename,
+                        status=FileOperationStatus.NORMALIZED,
+                        last_operation="normalize_language",
+                        changes_made=1
+                    )
+                    
                 except Exception as e:
-                    typer.secho(f"    Error normalizing {page.filename}: {e}", fg="red")
+                    handle_error(str(e), page.filename, "normalize_language")
             else:
-                typer.secho(f"  [{i}/{len(pages_info)}] Skipping {page.filename} (already Spanish)")
+                state_manager.update_file_status(
+                    filename=page.filename,
+                    status=FileOperationStatus.SKIPPED,
+                    last_operation="normalize_language"
+                )
+                typer.echo(f"  Skipping {page.filename} (already Spanish)")
+        
+        state_manager.mark_operation_complete("normalize_language")
+        state_manager.set_current_operation(None)
+    
+    state_manager.cleanup()
     
     if fs_manager.operations:
         fs_manager.print_operations_summary()
         
         if not dry_run:
             fs_manager.save_operations_log()
-            typer.secho(f"\n✓ Applied {fs_manager.changes_made} changes", fg="green")
+            typer.echo(f"\nApplied {fs_manager.changes_made} changes")
     else:
-        typer.secho("\nNo changes needed", fg="green")
+        typer.echo("\nNo changes needed")
 
 
 @app.command()

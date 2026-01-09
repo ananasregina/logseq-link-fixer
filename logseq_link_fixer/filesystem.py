@@ -30,10 +30,25 @@ class FilesystemManager:
                 continue
             
             old_link = correction.original_link.link_text
-            new_link = f"[[{correction.suggested_target}]]"
             
-            if correction.original_link.display_text:
-                new_link = f"[[{correction.suggested_target}|{correction.original_link.display_text}]]"
+            # Skip 'keep' actions and corrections without a valid target
+            if correction.action == 'keep':
+                continue
+            if not correction.suggested_target:
+                continue
+            
+            # Handle different action types
+            if correction.action == 'remove':
+                # Remove the link entirely
+                lines[line_num] = lines[line_num].replace(old_link, '')
+                new_link = '[REMOVED]'
+            elif correction.action in ['fix', 'merge']:
+                # Fix or merge the link to a new target
+                new_link = f"[[{correction.suggested_target}]]"
+                if correction.original_link.display_text:
+                    new_link = f"[[{correction.suggested_target}|{correction.original_link.display_text}]]"
+            else:
+                continue
             
             if old_link in lines[line_num]:
                 lines[line_num] = lines[line_num].replace(old_link, new_link)
@@ -63,6 +78,12 @@ class FilesystemManager:
         if not source_files:
             return False
         
+        # Check if all source files exist
+        missing_files = [f for f in source_files if not f.exists()]
+        if missing_files:
+            print(f"Warning: Cannot merge, source files do not exist: {missing_files}")
+            return False
+        
         merged_content = "\n\n---\n\n".join(page_contents)
         
         operation = {
@@ -84,6 +105,10 @@ class FilesystemManager:
 
     def split_page(self, source_file: Path, split_content: Dict[str, str]) -> bool:
         if not split_content:
+            return False
+        
+        if not source_file.exists():
+            print(f"Warning: Source file does not exist, cannot split: {source_file}")
             return False
         
         operation = {
@@ -108,6 +133,10 @@ class FilesystemManager:
         if old_path == new_path:
             return False
         
+        if not old_path.exists():
+            print(f"Warning: Source file does not exist, cannot rename: {old_path}")
+            return False
+        
         operation = {
             'type': 'rename_page',
             'old': str(old_path),
@@ -118,8 +147,12 @@ class FilesystemManager:
         self.changes_made += 1
         
         if not self.dry_run:
-            old_path.rename(new_path)
-            return True
+            try:
+                old_path.rename(new_path)
+                return True
+            except OSError as e:
+                print(f"Error renaming file {old_path} to {new_path}: {e}")
+                return False
         
         return False
 
@@ -151,6 +184,7 @@ class FilesystemManager:
         self.changes_made += 1
         
         if not self.dry_run:
+            filepath.parent.mkdir(parents=True, exist_ok=True)
             with open(filepath, 'w', encoding='utf-8') as f:
                 f.write(new_content)
             return True
