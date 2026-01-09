@@ -1,0 +1,30 @@
+[project]
+name = "logseq-link-fixer"
+version = "0.1.0"
+description = "AI-powered tool to fix and optimize markdown wikilinks in Logseq wikis"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "zai>=1.0.0",
+    "instructor>=1.0.0",
+    "pydantic>=2.0.0",
+    "python-dotenv>=1.0.0",
+    "markdown>=3.5.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "pytest-cov>=4.0.0",
+]
+
+[project.scripts]
+logseq-fixer = "logseq_link_fixer.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
