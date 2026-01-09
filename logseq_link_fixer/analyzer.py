@@ -215,7 +215,8 @@ Provide a consolidation plan that:
                 original_language=source_language,
                 normalized_text=text,
                 terminology_changes=[],
-                confidence=1.0
+                confidence=1.0,
+                suggested_filename=None
             )
         
         system_prompt = """You are an expert translator specializing in European Spanish (Spain).
@@ -239,6 +240,21 @@ IMPORTANT: You MUST return all required fields:
 - normalized_text: The translated/normalized text
 - confidence: A number between 0.0 and 1.0
 - terminology_changes: A list of tuples showing (original_term, normalized_term) for each change made
+- suggested_filename: Suggested Spanish filename (WITHOUT .md extension), or null if filename should not change
+
+Filename Guidelines:
+- Translate filename if it's English and describes content (e.g., "Career Timeline" → "Cronología Profesional")
+- Keep filename as-is for proper names, dates, or technical terms (e.g., "TinaNet", "2026-01-08", "Python")
+- Avoid non-Spanish characters where possible
+- Keep it concise and meaningful
+- Return null if filename shouldn't change
+
+Filename Examples:
+- "Career Timeline" → "Cronología Profesional"
+- "Personal Development" → "Desarrollo Personal"
+- "TinaNet Awakening" → null (proper name, keep as-is)
+- "2026-01-08 Daily Notes" → "2026-01-08 Diario" (keep date)
+- "API Documentation" → "Documentación API" (acronym kept)
 
 If the text is empty or contains no actual content (just punctuation), return it as-is with confidence 1.0."""
         
@@ -266,7 +282,8 @@ Provide the normalized Spanish version and list any terminology changes."""
                 original_language=source_language,
                 normalized_text=text,
                 terminology_changes=[],
-                confidence=0.0
+                confidence=0.0,
+                suggested_filename=None
             )
 
     def analyze_batch(self, pages: List[dict], available_pages: List[str]) -> dict:

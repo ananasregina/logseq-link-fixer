@@ -243,7 +243,139 @@ class FilesystemManager:
             json.dump(log_data, f, indent=2, ensure_ascii=False)
         
         print(f"Operations log saved to: {log_file}")
-
+    
     def reset(self):
         self.operations = []
         self.changes_made = 0
+    
+    def find_pages_linking_to(self, wiki_path: Path, target_page: str) -> List[Path]:
+        """
+        Find all markdown files that contain wikilinks to target page.
+        
+        Args:
+            wiki_path: Root directory of the wiki
+            target_page: Target page name (e.g., "Career Timeline")
+        
+        Returns:
+            List of file paths that contain links to target_page
+        """
+        from .models import Wikilink, LinkStatus, LinkCorrection
+        
+        linking_pages = []
+        for md_file in wiki_path.rglob('*.md'):
+            try:
+                with open(md_file, 'r', encoding='utf-8') as f:
+                    content = f.read()
+                # Check for wikilinks to target (with or without .md extension)
+                # Handle both [[target]] and [[target.md]] formats
+                if f"[[{target_page}]]" in content or f"[[{target_page}.md]]" in content:
+                    linking_pages.append(md_file)
+            except Exception:
+                continue
+        return linking_pages
+    
+    def create_link_corrections_for_rename(self, file_path: Path, old_name: str, new_name: str) -> List[LinkCorrection]:
+        """
+        Generate LinkCorrection objects for all links that need updating due to filename change.
+        
+        Args:
+            file_path: File to scan for links
+            old_name: Old page name (e.g., "Career Timeline")
+            new_name: New page name (e.g., "Cronología Profesional")
+        
+        Returns:
+            List of LinkCorrection objects with action='fix'
+        """
+        from .models import Wikilink, LinkStatus, LinkCorrection
+        import re
+        
+        corrections = []
+        
+        with open(file_path, 'r', encoding='utf-8') as f:
+            content = f.read()
+        
+        lines = content.split('\n')
+        
+        for line_num, line in enumerate(lines, 1):
+            # Find wikilinks pointing to old_name
+            for link_match in re.finditer(r'\[\[([^\]]+)\]\]', line):
+                link_content = link_match.group(1)
+                target, _ = link_content.split('|') if '|' in link_content else (link_content, None)
+                
+                # Check if this link points to old_name
+                if target == old_name or target == f"{old_name}.md":
+                    context = self._get_context(lines, line_num)
+                    
+                    corrections.append(LinkCorrection(
+                        original_link=Wikilink(
+                            link_text=f"[[{link_content}]]",
+                            target_page=target,
+                            display_text=None,
+                            line_number=line_num,
+                            context=context
+                        ),
+                        suggested_target=new_name,
+                        action='fix',
+                        reason=f'Update link from renamed page "{old_name}" to "{new_name}"',
+                        status=LinkStatus.BROKEN
+                    ))
+        
+        return corrections
+    
+    def _get_context(self, lines: List[str], line_num: int, context_lines: int = 2) -> str:
+        """Helper method to get context around a line number."""
+        start = max(0, line_num - context_lines - 1)
+        end = min(len(lines), line_num + context_lines)
+        return '\n'.join(lines[start:end])
+    
+    def rename_page_with_links(self, wiki_path: Path, old_path: Path, new_path: Path, update_links: bool = True) -> bool:
+        """
+        Rename page and optionally update all wikilinks pointing to it across the wiki.
+        
+        Args:
+            wiki_path: Root wiki directory for finding linking pages
+            old_path: Current file path (with .md extension)
+            new_path: New file path (with .md extension)
+            update_links: Whether to update links in other files (default: True)
+        
+        Returns:
+            True if successful, False otherwise
+        """
+        if old_path == new_path:
+            return False
+        
+        if not old_path.exists():
+            print(f"Warning: Source file does not exist: {old_path}")
+            return False
+        
+        # Check for collision
+        if new_path.exists():
+            print(f"Warning: Target file already exists, skipping rename: {new_path}")
+            return False
+        
+        old_name = old_path.stem
+        new_name = new_path.stem
+        
+        # Find all pages that link to old_name
+        linking_pages = self.find_pages_linking_to(wiki_path, old_name) if update_links else []
+        
+        # Create link corrections for each linking page
+        total_corrections = 0
+        for linking_page in linking_pages:
+            # Skip the file being renamed itself
+            if linking_page == old_path:
+                continue
+            corrections = self.create_link_corrections_for_rename(linking_page, old_name, new_name)
+            if corrections:
+                self.apply_link_corrections(linking_page, corrections)
+                total_corrections += len(corrections)
+        
+        # Perform the rename
+        result = self.rename_page(old_path, new_path)
+        
+        if result:
+            print(f"  Renamed {old_path.name} to {new_path.name}")
+            if update_links and total_corrections > 0:
+                print(f"  Updated {total_corrections} links across {len(linking_pages)} pages")
+        
+        return result

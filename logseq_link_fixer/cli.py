@@ -321,20 +321,70 @@ def analyze(
                     
                     normalization = analyzer.normalize_to_spanish(content, page.language)
                     
+                    changes_made_count = 0
+                    
+                    # Handle content normalization
                     if not dry_run:
                         fs_manager.update_page_content(
                             file_path,
                             normalization.normalized_text
                         )
-                        typer.echo(f"    Normalized successfully")
+                        typer.echo(f"    Content normalized")
+                    changes_made_count += 1
                     
-                    state_manager.update_file_status(
-                        filename=page.filename,
-                        status=FileOperationStatus.NORMALIZED,
-                        last_operation="normalize_language",
-                        changes_made=1
-                    )
-                    
+                    # Handle filename normalization
+                    if normalization.suggested_filename:
+                        new_filename = f"{normalization.suggested_filename}.md"
+                        new_path = wiki_path / new_filename
+                        
+                        if new_filename != page.filename:
+                            typer.echo(f"    Suggested filename: {new_filename}")
+                            
+                            if not dry_run:
+                                if fs_manager.rename_page_with_links(wiki_path, file_path, new_path):
+                                    typer.echo(f"    Renamed and updated links")
+                                    # Update state with new filename and track rename
+                                    state_manager.update_file_status(
+                                        filename=new_filename,
+                                        status=FileOperationStatus.NORMALIZED,
+                                        last_operation="normalize_language",
+                                        changes_made=changes_made_count + 1  # content + rename
+                                    )
+                                else:
+                                    typer.echo(f"    Warning: Rename failed (collision or error)")
+                                    # Still record content normalization even if rename failed
+                                    state_manager.update_file_status(
+                                        filename=page.filename,
+                                        status=FileOperationStatus.NORMALIZED,
+                                        last_operation="normalize_language",
+                                        changes_made=changes_made_count
+                                    )
+                            else:
+                                typer.echo(f"    [Dry-run] Would rename to: {new_filename}")
+                                typer.echo(f"    [Dry-run] Would update all links")
+                                state_manager.update_file_status(
+                                    filename=page.filename,
+                                    status=FileOperationStatus.NORMALIZED,
+                                    last_operation="normalize_language",
+                                    changes_made=changes_made_count
+                                )
+                        else:
+                            # Filename same as suggestion, only content changed
+                            state_manager.update_file_status(
+                                filename=page.filename,
+                                status=FileOperationStatus.NORMALIZED,
+                                last_operation="normalize_language",
+                                changes_made=changes_made_count
+                            )
+                    else:
+                        # No filename change, just content
+                        state_manager.update_file_status(
+                            filename=page.filename,
+                            status=FileOperationStatus.NORMALIZED,
+                            last_operation="normalize_language",
+                            changes_made=changes_made_count
+                        )
+                            
                 except Exception as e:
                     handle_error(str(e), page.filename, "normalize_language")
             else:

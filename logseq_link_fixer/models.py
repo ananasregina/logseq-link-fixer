@@ -90,6 +90,7 @@ class LanguageNormalization(BaseModel):
     normalized_text: str = Field(..., description="Text normalized to Spanish (Spain)")
     terminology_changes: List[tuple] = Field(default_factory=list, description="List of (original, normalized) term changes")
     confidence: float = Field(..., ge=0.0, le=1.0, description="Confidence in normalization")
+    suggested_filename: Optional[str] = Field(None, description="Suggested Spanish filename (without .md extension), or null if filename should not change")
 
 
 class BatchAnalysisResult(BaseModel):
@@ -117,6 +118,7 @@ class ProcessedFile(BaseModel):
     timestamp: str = Field(..., description="ISO timestamp of last update")
     changes_made: int = Field(default=0, description="Number of changes applied to this file")
     error: Optional[str] = Field(None, description="Error message if status is FAILED")
+    renamed_from: Optional[str] = Field(None, description="Previous filename if this file was renamed")
 
 
 class ProcessingState(BaseModel):
