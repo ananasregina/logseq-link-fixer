@@ -12,7 +12,7 @@ from logseq_link_fixer.state_manager import StateManager
 from logseq_link_fixer.models import FileOperationStatus, ProcessedFile
 
 app = typer.Typer(
-    help="AI-powered Logseq link fixer using Z.AI GLM 4.7"
+    help="AI-powered Logseq link fixer using Z.AI GLM 4.5"
 )
 
 
@@ -62,6 +62,11 @@ def analyze(
         None,
         "--api-key",
         help="Z.AI API key (or set ZAI_API_KEY env var)"
+    ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        help="LLM model to use (or set MODEL env var, default: glm-4.5-air)"
     )
 ):
     load_dotenv()
@@ -130,7 +135,7 @@ def analyze(
             raise typer.Exit(1)
     
     try:
-        analyzer = LLMAnalyzer(api_key=api_key)
+        analyzer = LLMAnalyzer(api_key=api_key, model=model)
     except ValueError as e:
         typer.echo(f"{e}")
         typer.echo("Set ZAI_API_KEY environment variable or use --api-key option")

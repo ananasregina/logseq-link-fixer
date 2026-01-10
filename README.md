@@ -1,14 +1,18 @@
 # Logseq Link Fixer
 
-AI-powered tool to fix and optimize markdown wikilinks in Logseq wikis using Z.AI GLM 4.7 model with Instructor for structured output.
+AI-powered tool to fix and optimize markdown wikilinks in Logseq wikis using Z.AI GLM 4.5 model with Instructor for structured output.
 
 ## Features
 
 - **Link Analysis**: Automatically detect and fix broken or incorrect wikilinks
 - **Page Consolidation**: Intelligently merge duplicate pages and split overly broad topics
 - **Language Normalization**: Convert polylingual content to standardized Spanish (Spain)
+- **Smart File Renaming**: Rename pages to Spanish with automatic link updates across the wiki
+- **Resume Capability**: Resume interrupted runs from where they left off
+- **State Tracking**: Track progress file-by-file with detailed status
 - **Dry-Run Mode**: Preview changes before applying them
 - **Automatic Backups**: Safe operations with automatic backup creation
+- **Operations Logging**: JSON logs with detailed change history
 - **Comprehensive Testing**: Non-destructive testing using backup copies
 
 ## Requirements
@@ -31,15 +35,19 @@ pip install -e .
 
 ## Configuration
 
-Set your Z.AI API key:
+Set your Z.AI API key and optionally the model:
 
 ```bash
-# Option 1: Environment variable
+# Option 1: Environment variables
 export ZAI_API_KEY="your-api-key-here"
+export MODEL="glm-4.5-air"  # Optional, defaults to glm-4.5-air
 
 # Option 2: .env file
 echo "ZAI_API_KEY=your-api-key-here" > .env
+echo "MODEL=glm-4.5-air" >> .env
 ```
+
+The model can also be specified on the command line using the `--model` option, which takes priority over the environment variable.
 
 ## Usage
 
@@ -72,6 +80,22 @@ logseq-fixer analyze /path/to/your/logseq/wiki
 # Backup and apply all optimizations
 logseq-fixer analyze /path/to/your/logseq/wiki --consolidate --normalize-language
 ```
+
+After applying changes, an operations log is saved as `operations_log_YYYYMMDD_HHMMSS.json` with a complete record of all modifications.
+
+### Resuming Interrupted Runs
+
+If a run is interrupted, you can resume from where it left off:
+
+```bash
+# Resume from previous interrupted run
+logseq-fixer analyze /path/to/your/logseq/wiki --resume
+
+# The tool will skip already-processed files and continue
+# State is preserved in .logseq-fixer-state.json
+```
+
+**Important**: When resuming, the same options (dry-run status) must be used. You cannot resume a dry-run with a real run, or vice versa.
 
 ### Testing with Safe Copy
 
@@ -114,11 +138,13 @@ Analyze and fix your Logseq wiki.
 
 **Options:**
 - `--dry-run, -d`: Show changes without applying them (recommended first)
-- `--backup, -b` / `--no-backup, -B`: Create backup before applying changes (default: on)
+- `--resume, -r`: Resume from a previous interrupted run
+- `--backup, -b` / `--no-backup, -B`: Create backup before applying changes (default: on, skipped on resume)
 - `--analyze-links, --no-analyze-links`: Analyze and fix broken wikilinks (default: on)
 - `--consolidate, -c` / `--no-consolidate, -C`: Analyze and suggest page consolidation
 - `--normalize-language, -n` / `--no-normalize-language, -N`: Normalize content to Spanish (Spain)
 - `--api-key`: Z.AI API key (overrides ZAI_API_KEY env var)
+- `--model`: LLM model to use (overrides MODEL env var, default: glm-4.5-air)
 
 ### `test-wiki` command
 
@@ -160,7 +186,7 @@ Remove old backups.
 
 1. Parses all markdown files to extract wikilinks
 2. Compares link targets against available pages
-3. Uses Z.AI GLM 4.7 to analyze link context
+3. Uses Z.AI GLM 4.5 to analyze link context
 4. Provides structured corrections with reasons
 
 ### Page Consolidation
@@ -176,6 +202,15 @@ Remove old backups.
 - Translates content to European Spanish
 - Uses Spain-specific terminology (not Latin American)
 - Preserves markdown formatting
+- **Smart File Renaming**: Suggests Spanish filenames and automatically updates all wikilinks across the wiki pointing to renamed pages
+
+### State Management & Resume
+
+- Progress tracking file-by-file using `.logseq-fixer-state.json`
+- Resume interrupted runs from last processed file
+- Tracks which operations were completed for each file
+- Handles failures gracefully with retry logic
+- Automatic cleanup on successful completion
 
 ### Safety Features
 
@@ -183,6 +218,8 @@ Remove old backups.
 - **Automatic Backups**: Timestamped backups before changes
 - **Checksum Verification**: Compare backups before restore
 - **Test Copies**: Isolated environment for experimentation
+- **Collision Detection**: Prevents file overwrites during renaming
+- **Operations Logging**: JSON logs with full change history
 
 ## Running Tests
 
@@ -224,6 +261,11 @@ logseq-fixer analyze ~/Documents/Logseq --consolidate
 ```bash
 # For polylingual wikis
 logseq-fixer analyze ~/Documents/Logseq --normalize-language
+
+# This will:
+# - Translate content to European Spanish
+# - Suggest Spanish filenames
+# - Automatically update all wikilinks pointing to renamed files
 ```
 
 ### Complete Workflow
@@ -239,6 +281,9 @@ logseq-fixer analyze ~/Documents/Logseq_test_* --dry-run --consolidate --normali
 
 # 4. Apply to real wiki
 logseq-fixer analyze ~/Documents/Logseq --consolidate --normalize-language
+
+# 5. If interrupted, resume
+logseq-fixer analyze ~/Documents/Logseq --resume
 ```
 
 ## Troubleshooting
@@ -250,6 +295,14 @@ Error: ZAI_API_KEY not found in environment variables or provided
 ```
 
 **Solution**: Set the environment variable or use `--api-key` option.
+
+### Model Configuration
+
+```
+Error: Invalid model name or model not found
+```
+
+**Solution**: Verify the model name is correct. The model must be available on the Z.AI API. Set the `MODEL` environment variable or use the `--model` CLI option to specify a valid model (default: glm-4.5-air).
 
 ### Import Errors
 
@@ -266,6 +319,24 @@ FileExistsError: Backup directory already exists
 ```
 
 **Solution**: Use a different timestamp or manually remove the backup directory.
+
+### Previous State Found
+
+```
+Previous state file found
+  Use --resume to continue from where you left off
+  Or remove .logseq-fixer-state.json to start fresh
+```
+
+**Solution**: Either use `--resume` to continue, or delete `.logseq-fixer-state.json` to start fresh.
+
+### Cannot Resume with Different Mode
+
+```
+Cannot resume a non-dry-run session with --dry-run
+```
+
+**Solution**: When resuming, use the same mode (dry-run or actual run) as the original session. You cannot switch modes when resuming.
 
 ## License
 

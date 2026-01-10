@@ -19,12 +19,14 @@ from .models import (
 
 
 class LLMAnalyzer:
-    def __init__(self, api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None):
         load_dotenv()
         
         self.api_key = api_key or os.getenv("ZAI_API_KEY")
         if not self.api_key:
             raise ValueError("ZAI_API_KEY not found in environment variables or provided")
+        
+        self.model = model or os.getenv("MODEL", "glm-4.5-air")
         
         self.client = OpenAI(
             api_key=self.api_key,
@@ -54,7 +56,7 @@ class LLMAnalyzer:
         for attempt in range(max_retries + 1):
             try:
                 return self.analyzer.chat.completions.create(
-                    model="glm-4.5-air",
+                    model=self.model,
                     response_model=response_model,
                     messages=messages,
                     temperature=temperature
