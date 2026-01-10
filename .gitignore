@@ -20,3 +20,4 @@ htmlcov/
 *.bak
 test_wiki/
 backup_wiki/
+operations*
