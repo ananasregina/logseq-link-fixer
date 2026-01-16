@@ -4,6 +4,7 @@ from .analyzer import LLMAnalyzer
 from .filesystem import FilesystemManager
 from .backup import BackupManager
 from .state_manager import StateManager
+from .logger import Logger
 
 __all__ = [
     'models',
@@ -12,4 +13,5 @@ __all__ = [
     'FilesystemManager',
     'BackupManager',
     'StateManager',
+    'Logger',
 ]

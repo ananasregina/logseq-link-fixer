@@ -1,7 +1,11 @@
 import typer
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List
 import sys
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
 
 from logseq_link_fixer.parser import MarkdownParser
@@ -10,6 +14,26 @@ from logseq_link_fixer.filesystem import FilesystemManager
 from logseq_link_fixer.backup import BackupManager
 from logseq_link_fixer.state_manager import StateManager
 from logseq_link_fixer.models import FileOperationStatus, ProcessedFile
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from logseq_link_fixer.logger import Logger
+from logseq_link_fixer.concurrency import AdaptiveSemaphore
+
+from rich.console import Console, Group
+from rich.progress import (
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    BarColumn,
+    TaskProgressColumn,
+    TimeRemainingColumn,
+)
+from rich.live import Live
+from rich.layout import Layout
+from rich.panel import Panel
+from rich.text import Text
+
+console = Console()
 
 app = typer.Typer(
     help="AI-powered Logseq link fixer using Z.AI GLM 4.5"
@@ -67,12 +91,33 @@ def analyze(
         None,
         "--model",
         help="LLM model to use (or set MODEL env var, default: glm-4.5-air)"
+    ),
+    parallelism: Optional[int] = typer.Option(
+        None,
+        "--parallelism",
+        "-p",
+        help="Number of parallel LLM calls (default: 1 or PARALLELISM env var)"
     )
 ):
     load_dotenv()
     
+    # Get parallelism from option, env, or default to 1
+    if parallelism is None:
+        parallelism_env = os.getenv("PARALLELISM", "1")
+        try:
+            parallelism = int(parallelism_env)
+        except ValueError:
+            parallelism = 1
+    
+    adaptive_limiter = AdaptiveSemaphore(parallelism)
+    lock = threading.Lock()
     state_manager = StateManager(wiki_path)
     operations = []
+    
+    backup_manager = BackupManager(wiki_path)
+    log_dir = backup_manager.backup_dir / "logs"
+    logger = Logger(log_dir)
+    logger.log_info(f"Starting logseq-fixer for wiki: {wiki_path}")
     
     if resume:
         if not state_manager.state_exists():
@@ -176,53 +221,236 @@ def analyze(
         pending_files = state_manager.get_pending_files([p.filename for p in pages_info], "analyze_links")
         typer.echo(f"Processing {len(pending_files)} pending files...")
         
-        for i, filename in enumerate(pending_files, 1):
-            page = next(p for p in pages_info if p.filename == filename)
+        total_links_found = 0
+        total_corrections_generated = 0
+        total_corrections_applied = 0
+        files_processed = 0
+        
+        error_log = []
+        
+        progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            TimeRemainingColumn(),
+            console=console,
+        )
+        
+        layout = Layout()
+        layout.split_column(
+            Layout(name="progress", ratio=2),
+            Layout(name="errors", size=8)
+        )
+        
+        def update_tui():
+            log_text = Text.from_markup("\n".join(error_log[-6:]))
+            layout["errors"].update(Panel(log_text, title="Activity & Error Log", border_style="blue"))
+            layout["progress"].update(progress)
+
+        with Live(layout, refresh_per_second=4) as live:
+            total_task = progress.add_task("[cyan]Overall Progress", total=len(pending_files))
+            file_tasks = {}
             
-            typer.echo(f"  [{i}/{len(pending_files)}] Analyzing {page.filename}...")
-            
-            wikilinks_text = [link.link_text for link in page.wikilinks]
-            
-            if wikilinks_text:
-                try:
-                    page_path = wiki_path / page.filename
-                    with open(page_path, 'r', encoding='utf-8') as f:
-                        page_content = f.read()
+            def process_link_file(filename: str, index: int, total_pending: int):
+                nonlocal total_links_found, total_corrections_generated, total_corrections_applied, files_processed
+                
+                page = next(p for p in pages_info if p.filename == filename)
+                
+                with lock:
+                    file_tasks[filename] = progress.add_task(f"[white]Analyzing {page.filename}", total=1)
+                    update_tui()
+                
+                wikilinks = page.wikilinks
+                wikilinks_text = [link.link_text for link in wikilinks]
+                
+                file_info = {
+                    'filename': page.filename,
+                    'wikilinks_count': len(wikilinks),
+                    'language': page.language.value
+                }
+                
+                with lock:
+                    logger.log_file_start(page.filename, file_info)
+                
+                if wikilinks:
+                    with lock:
+                        total_links_found += len(wikilinks)
                     
-                    analysis = analyzer.analyze_page_links(
-                        page,
-                        page_content,
-                        wikilinks_text,
-                        available_pages
-                    )
-                    
-                    corrections = analysis.link_corrections
-                    changes_count = len(corrections)
-                    
-                    if corrections:
-                        typer.echo(f"    Found {changes_count} issue(s)")
-                        fs_manager.apply_link_corrections(
-                            wiki_path / page.filename,
-                            corrections
+                    try:
+                        with lock:
+                            logger.log_wikilinks_found(
+                                page.filename,
+                                [w.model_dump() for w in wikilinks]
+                            )
+                        
+                        page_path = wiki_path / page.filename
+                        with open(page_path, 'r', encoding='utf-8') as f:
+                            page_content = f.read()
+                        
+                        # Use adaptive limiter for LLM call
+                        max_llm_retries = 3
+                        for llm_attempt in range(max_llm_retries):
+                            adaptive_limiter.acquire()
+                            try:
+                                analysis = analyzer.analyze_page_links(
+                                    page,
+                                    page_content,
+                                    wikilinks_text,
+                                    available_pages
+                                )
+                                
+                                # Check for errors in analysis (analyzer currently catches and returns issues)
+                                if any("Analysis failed" in issue for issue in analysis.issues):
+                                    error_msg = analysis.issues[0]
+                                    if "429" in error_msg or "rate limit" in error_msg.lower():
+                                        new_limit = adaptive_limiter.report_error(is_rate_limit=True)
+                                        with lock:
+                                            error_log.append(f"[yellow]Rate limit on {filename}, limit reduced to {new_limit}[/yellow]")
+                                            update_tui()
+                                        time.sleep(2 ** llm_attempt) # Exponential backoff
+                                        continue
+                                    elif "500" in error_msg or "Network error" in error_msg:
+                                        adaptive_limiter.report_error(is_rate_limit=False)
+                                        with lock:
+                                            error_log.append(f"[orange3]Network error on {filename}, retrying...[/orange3]")
+                                            update_tui()
+                                        time.sleep(1)
+                                        continue
+                                    else:
+                                        with lock:
+                                            # Clean up instructor error blocks
+                                            clean_msg = error_msg
+                                            if "<last_exception>" in error_msg:
+                                                clean_msg = error_msg.split("<last_exception>")[-1].split("</last_exception>")[0].strip()
+                                            elif "<failed_attempts>" in error_msg:
+                                                clean_msg = "Analysis failed after retries"
+                                            
+                                            error_log.append(f"[red]Failed: {filename}: {clean_msg[:120]}[/red]")
+                                            update_tui()
+                                        break
+                                
+                                adaptive_limiter.report_success()
+                                break
+                            except Exception as e:
+                                adaptive_limiter.report_error(is_rate_limit=False)
+                                with lock:
+                                    error_log.append(f"[red]Error on {filename}: {str(e)[:100]}[/red]")
+                                    update_tui()
+                                break
+                            finally:
+                                adaptive_limiter.release()
+                        else:
+                            # If we exhausted retries
+                            raise Exception(f"Failed to analyze {filename} after {max_llm_retries} attempts")
+
+                        corrections = analysis.link_corrections
+                        issues = analysis.issues
+                        changes_count = len(corrections)
+                        
+                        with lock:
+                            total_corrections_generated += changes_count
+                            result = {'corrections_applied': 0, 'modified': False}
+                            
+                            if corrections:
+                                with lock:
+                                    error_log.append(f"[yellow]Found {changes_count} issues in {page.filename}[/yellow]")
+                                    update_tui()
+                                
+                                logger.log_corrections_generated(
+                                    page.filename,
+                                    [c.model_dump() for c in corrections]
+                                )
+                                
+                                result = fs_manager.apply_link_corrections(
+                                    wiki_path / page.filename,
+                                    corrections,
+                                    logger
+                                )
+                                
+                                if result['modified']:
+                                    total_corrections_applied += result['corrections_applied']
+                                    with lock:
+                                        error_log.append(f"[green]Applied {result['corrections_applied']} corrections to {page.filename}[/green]")
+                                        update_tui()
+                            # elif issues:
+                            #    progress.console.print(f"[blue]    {page.filename}: Found {len(issues)} issue(s) (no corrections needed)")
+                            
+                            file_result = {
+                                'filename': page.filename,
+                                'links_found': len(wikilinks),
+                                'issues_found': len(issues),
+                                'corrections_generated': len(corrections),
+                                'corrections_applied': result.get('corrections_applied', 0),
+                                'modified': result.get('modified', False)
+                            }
+                            logger.log_file_complete(page.filename, file_result)
+                            
+                            state_manager.update_file_status(
+                                filename=page.filename,
+                                status=FileOperationStatus.LINKS_CORRECTED,
+                                last_operation="analyze_links",
+                                changes_made=result.get('corrections_applied', 0)
+                            )
+                            files_processed += 1
+                            progress.update(file_tasks[filename], completed=1, description=f"[green]Done: {page.filename}")
+                            progress.advance(total_task)
+                            
+                    except Exception as e:
+                        with lock:
+                            logger.log_error(f"Error processing {page.filename}", {
+                                'error': str(e),
+                                'filename': page.filename
+                            })
+                            error_log.append(f"[bold red]    {page.filename}: Critical Error: {str(e)[:100]}[/bold red]")
+                            state_manager.update_file_status(
+                                filename=page.filename,
+                                status=FileOperationStatus.FAILED,
+                                last_operation="analyze_links",
+                                error=str(e)
+                            )
+                            progress.update(file_tasks[filename], description=f"[red]Failed: {page.filename}")
+                            progress.advance(total_task)
+                else:
+                    with lock:
+                        state_manager.update_file_status(
+                            filename=page.filename,
+                            status=FileOperationStatus.SKIPPED,
+                            last_operation="analyze_links"
                         )
-                    
-                    state_manager.update_file_status(
-                        filename=page.filename,
-                        status=FileOperationStatus.LINKS_CORRECTED,
-                        last_operation="analyze_links",
-                        changes_made=changes_count
-                    )
-                    typer.echo("    Completed")
-                    
-                except Exception as e:
-                    handle_error(str(e), page.filename, "analyze_links")
+                        # progress.console.print(f"[dim]    {page.filename}: No wikilinks found")
+                        logger.log_file_complete(page.filename, {
+                            'filename': page.filename,
+                            'links_found': 0,
+                            'skipped': True
+                        })
+                        progress.update(file_tasks[filename], completed=1, description=f"[dim]Skipped: {page.filename}")
+                        progress.advance(total_task)
+
+            if parallelism > 1 and len(pending_files) > 1:
+                # We can't print easily inside Live without corrupting it if we use console.print
+                # but Live works fine if we just update the model.
+                with ThreadPoolExecutor(max_workers=parallelism) as executor:
+                    futures = [executor.submit(process_link_file, filename, i, len(pending_files)) 
+                              for i, filename in enumerate(pending_files, 1)]
+                    for future in as_completed(futures):
+                        try:
+                            future.result()
+                        except Exception as e:
+                            with lock:
+                                error_log.append(f"[bold red]Thread error: {e}[/bold red]")
             else:
-                state_manager.update_file_status(
-                    filename=page.filename,
-                    status=FileOperationStatus.SKIPPED,
-                    last_operation="analyze_links"
-                )
-                typer.echo("    No wikilinks found")
+                for i, filename in enumerate(pending_files, 1):
+                    process_link_file(filename, i, len(pending_files))
+        
+        link_summary = {
+            'total_files_processed': files_processed,
+            'total_links_found': total_links_found,
+            'total_corrections_generated': total_corrections_generated,
+            'total_corrections_applied': total_corrections_applied,
+            'success_rate': f"{(total_corrections_applied / total_corrections_generated * 100):.1f}%" if total_corrections_generated > 0 else "N/A"
+        }
+        logger.log_analysis("link_analysis_summary", "Link analysis operation summary", link_summary)
         
         state_manager.mark_operation_complete("analyze_links")
         state_manager.set_current_operation(None)
@@ -303,61 +531,142 @@ def analyze(
         pending_files = state_manager.get_pending_files([p.filename for p in pages_info], "normalize_language")
         typer.echo(f"Processing {len(pending_files)} pending files...")
         
-        for i, filename in enumerate(pending_files, 1):
-            page = next(p for p in pages_info if p.filename == filename)
-            
-            if page.language.value != "es":
-                typer.echo(f"  [{i}/{len(pending_files)}] Normalizing {page.filename} ({page.language.value} -> es)...")
+        error_log = []
+
+        progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            TimeRemainingColumn(),
+            console=console,
+        )
+        
+        layout = Layout()
+        layout.split_column(
+            Layout(name="progress", ratio=2),
+            Layout(name="errors", size=8)
+        )
+        
+        def update_tui_norm():
+            log_text = Text.from_markup("\n".join(error_log[-6:]))
+            layout["errors"].update(Panel(log_text, title="Activity & Error Log", border_style="blue"))
+            layout["progress"].update(progress)
+
+        with Live(layout, refresh_per_second=4) as live:
+            total_task = progress.add_task("[cyan]Overall Progress", total=len(pending_files))
+            file_tasks = {}
+
+            def process_normalization_file(filename: str, index: int, total_pending: int):
+                page = next(p for p in pages_info if p.filename == filename)
                 
-                file_path = wiki_path / page.filename
+                with lock:
+                    file_tasks[filename] = progress.add_task(f"[white]Normalizing {page.filename}", total=1)
+                    update_tui_norm()
                 
-                if not file_path.exists():
-                    typer.echo(f"    Warning: File does not exist, skipping: {file_path}")
-                    state_manager.update_file_status(
-                        filename=page.filename,
-                        status=FileOperationStatus.FAILED,
-                        last_operation="normalize_language"
-                    )
-                    continue
-                
-                try:
-                    with open(file_path, 'r', encoding='utf-8') as f:
-                        content = f.read()
+                if page.language.value != "es":
+                    file_path = wiki_path / page.filename
                     
-                    normalization = analyzer.normalize_to_spanish(content, page.language)
-                    
-                    changes_made_count = 0
-                    
-                    # Handle content normalization
-                    if not dry_run:
-                        fs_manager.update_page_content(
-                            file_path,
-                            normalization.normalized_text
-                        )
-                        typer.echo(f"    Content normalized")
-                    changes_made_count += 1
-                    
-                    # Handle filename normalization
-                    if normalization.suggested_filename:
-                        new_filename = f"{normalization.suggested_filename}.md"
-                        new_path = wiki_path / new_filename
-                        
-                        if new_filename != page.filename:
-                            typer.echo(f"    Suggested filename: {new_filename}")
-                            
-                            if not dry_run:
-                                if fs_manager.rename_page_with_links(wiki_path, file_path, new_path):
-                                    typer.echo(f"    Renamed and updated links")
-                                    # Update state with new filename and track rename
-                                    state_manager.update_file_status(
-                                        filename=new_filename,
-                                        status=FileOperationStatus.NORMALIZED,
-                                        last_operation="normalize_language",
-                                        changes_made=changes_made_count + 1  # content + rename
-                                    )
+                    if not file_path.exists():
+                        with lock:
+                            error_log.append(f"[yellow]    {page.filename}: Warning: File does not exist, skipping[/yellow]")
+                            state_manager.update_file_status(
+                                filename=page.filename,
+                                status=FileOperationStatus.FAILED,
+                                last_operation="normalize_language"
+                            )
+                            progress.update(file_tasks[filename], description=f"[yellow]Skipped: {page.filename}")
+                            progress.advance(total_task)
+                        return
+
+                    try:
+                        # Use adaptive limiter for LLM call
+                        max_llm_retries = 3
+                        for llm_attempt in range(max_llm_retries):
+                            adaptive_limiter.acquire()
+                            try:
+                                with lock:
+                                    with open(file_path, 'r', encoding='utf-8') as f:
+                                        content = f.read()
+                                
+                                normalization = analyzer.normalize_to_spanish(content, page.language)
+                                
+                                # Check for errors in normalization (analyzer returns confidence 0.0 on fail)
+                                if normalization.confidence == 0.0:
+                                    with lock:
+                                        error_log.append(f"[red]Normalization failed on {filename}[/red]")
+                                        update_tui_norm()
+                                    break
+                                
+                                adaptive_limiter.report_success()
+                                break
+                            except Exception as e:
+                                if "429" in str(e) or "rate limit" in str(e).lower():
+                                    new_limit = adaptive_limiter.report_error(is_rate_limit=True)
+                                    with lock:
+                                        error_log.append(f"[yellow]Rate limit on {filename}, limit reduced to {new_limit}[/yellow]")
+                                        update_tui_norm()
+                                    time.sleep(2 ** llm_attempt)
+                                    continue
                                 else:
-                                    typer.echo(f"    Warning: Rename failed (collision or error)")
-                                    # Still record content normalization even if rename failed
+                                    adaptive_limiter.report_error(is_rate_limit=False)
+                                    with lock:
+                                        error_log.append(f"[red]Error on {filename}: {str(e)[:100]}[/red]")
+                                        update_tui_norm()
+                                    break
+                            finally:
+                                adaptive_limiter.release()
+                        
+                        with lock:
+                            changes_made_count = 0
+                            # Handle content normalization
+                            if not dry_run:
+                                fs_manager.update_page_content(
+                                    file_path,
+                                    normalization.normalized_text
+                                )
+                                with lock:
+                                    error_log.append(f"[green]{page.filename}: Content normalized[/green]")
+                                    update_tui_norm()
+                            changes_made_count += 1
+                            
+                            # Handle filename normalization
+                            if normalization.suggested_filename:
+                                new_filename = f"{normalization.suggested_filename}.md"
+                                new_path = wiki_path / new_filename
+                                
+                                if new_filename != page.filename:
+                                    with lock:
+                                        error_log.append(f"[blue]{page.filename}: Renaming to {new_filename}[/blue]")
+                                        update_tui_norm()
+                                    
+                                    if not dry_run:
+                                        if fs_manager.rename_page_with_links(wiki_path, file_path, new_path):
+                                            state_manager.update_file_status(
+                                                filename=new_filename,
+                                                status=FileOperationStatus.NORMALIZED,
+                                                last_operation="normalize_language",
+                                                changes_made=changes_made_count + 1
+                                            )
+                                        else:
+                                            with lock:
+                                                error_log.append(f"[red]{filename}: Rename failed[/red]")
+                                                update_tui_norm()
+                                            state_manager.update_file_status(
+                                                filename=page.filename,
+                                                status=FileOperationStatus.NORMALIZED,
+                                                last_operation="normalize_language",
+                                                changes_made=changes_made_count
+                                            )
+                                    else:
+                                        # progress.console.print(f"[dim]    {page.filename}: [Dry-run] Would rename to: {new_filename}")
+                                        state_manager.update_file_status(
+                                            filename=page.filename,
+                                            status=FileOperationStatus.NORMALIZED,
+                                            last_operation="normalize_language",
+                                            changes_made=changes_made_count
+                                        )
+                                else:
                                     state_manager.update_file_status(
                                         filename=page.filename,
                                         status=FileOperationStatus.NORMALIZED,
@@ -365,45 +674,66 @@ def analyze(
                                         changes_made=changes_made_count
                                     )
                             else:
-                                typer.echo(f"    [Dry-run] Would rename to: {new_filename}")
-                                typer.echo(f"    [Dry-run] Would update all links")
                                 state_manager.update_file_status(
                                     filename=page.filename,
                                     status=FileOperationStatus.NORMALIZED,
                                     last_operation="normalize_language",
                                     changes_made=changes_made_count
                                 )
-                        else:
-                            # Filename same as suggestion, only content changed
+                            progress.update(file_tasks[filename], completed=1, description=f"[green]Done: {page.filename}")
+                            progress.advance(total_task)
+                    except Exception as e:
+                        with lock:
+                            error_log.append(f"[bold red]    {page.filename}: Critical Error: {str(e)[:100]}[/bold red]")
                             state_manager.update_file_status(
                                 filename=page.filename,
-                                status=FileOperationStatus.NORMALIZED,
+                                status=FileOperationStatus.FAILED,
                                 last_operation="normalize_language",
-                                changes_made=changes_made_count
+                                error=str(e)
                             )
-                    else:
-                        # No filename change, just content
+                            progress.update(file_tasks[filename], description=f"[red]Failed: {page.filename}")
+                            progress.advance(total_task)
+                else:
+                    with lock:
                         state_manager.update_file_status(
                             filename=page.filename,
-                            status=FileOperationStatus.NORMALIZED,
-                            last_operation="normalize_language",
-                            changes_made=changes_made_count
+                            status=FileOperationStatus.SKIPPED,
+                            last_operation="normalize_language"
                         )
-                            
-                except Exception as e:
-                    handle_error(str(e), page.filename, "normalize_language")
+                        # progress.console.print(f"[dim]  Skipping {page.filename} (already Spanish)")
+                        progress.update(file_tasks[filename], completed=1, description=f"[dim]Skipped: {page.filename}")
+                        progress.advance(total_task)
+
+            if parallelism > 1 and len(pending_files) > 1:
+                with ThreadPoolExecutor(max_workers=parallelism) as executor:
+                    futures = [executor.submit(process_normalization_file, filename, i, len(pending_files)) 
+                              for i, filename in enumerate(pending_files, 1)]
+                    for future in as_completed(futures):
+                        try:
+                            future.result()
+                        except Exception as e:
+                            with lock:
+                                error_log.append(f"[bold red]Thread error: {e}[/bold red]")
             else:
-                state_manager.update_file_status(
-                    filename=page.filename,
-                    status=FileOperationStatus.SKIPPED,
-                    last_operation="normalize_language"
-                )
-                typer.echo(f"  Skipping {page.filename} (already Spanish)")
+                for i, filename in enumerate(pending_files, 1):
+                    process_normalization_file(filename, i, len(pending_files))
         
         state_manager.mark_operation_complete("normalize_language")
         state_manager.set_current_operation(None)
     
     state_manager.cleanup()
+    
+    final_summary = {
+        'run_timestamp': logger.run_id,
+        'wiki_path': str(wiki_path),
+        'dry_run': dry_run,
+        'total_files': len(pages_info),
+        'operations_performed': operations,
+        'total_changes_made': fs_manager.changes_made,
+        'operations_log_count': len(fs_manager.operations)
+    }
+    logger.log_run_summary(final_summary)
+    logger.close()
     
     if fs_manager.operations:
         fs_manager.print_operations_summary()
@@ -411,6 +741,7 @@ def analyze(
         if not dry_run:
             fs_manager.save_operations_log()
             typer.echo(f"\nApplied {fs_manager.changes_made} changes")
+            typer.echo(f"\nLogs saved to: {log_dir}")
     else:
         typer.echo("\nNo changes needed")
 

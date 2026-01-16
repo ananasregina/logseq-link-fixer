@@ -149,7 +149,7 @@ Provide a detailed analysis of link issues and corrections."""
                 suggestions=partial_response.suggestions or []
             )
         except Exception as e:
-            print(f"LLM parsing error: {e}")
+            # print(f"LLM parsing error: {e}")
             return PageAnalysis(
                 page=page_info,
                 link_corrections=[],

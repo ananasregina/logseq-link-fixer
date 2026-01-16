@@ -14,22 +14,33 @@ class FilesystemManager:
         self.operations = []
         self.changes_made = 0
 
-    def apply_link_corrections(self, filepath: Path, corrections: List[LinkCorrection]) -> bool:
+    def apply_link_corrections(self, filepath: Path, corrections: List[LinkCorrection], 
+                            logger=None) -> dict:
         if not corrections:
-            return False
+            return {'success': False, 'modified': False, 'corrections_applied': 0}
         
         with open(filepath, 'r', encoding='utf-8') as f:
             content = f.read()
         
         lines = content.split('\n')
         modified = False
+        corrections_applied = 0
+        results = {
+            'success': False,
+            'modified': False,
+            'corrections_applied': 0,
+            'correction_results': []
+        }
         
         for correction in corrections:
             line_num = correction.original_link.line_number - 1
             if line_num >= len(lines):
+                if logger:
+                    logger.log_warning(f"Line number {correction.original_link.line_number} out of range for {filepath.name}")
                 continue
             
             old_link = correction.original_link.link_text
+            line_before = lines[line_num]
             
             # Skip 'keep' actions and corrections without a valid target
             if correction.action == 'keep':
@@ -50,9 +61,14 @@ class FilesystemManager:
             else:
                 continue
             
+            correction_success = False
+            
             if old_link in lines[line_num]:
                 lines[line_num] = lines[line_num].replace(old_link, new_link)
+                line_after = lines[line_num]
                 modified = True
+                correction_success = True
+                corrections_applied += 1
                 
                 operation = {
                     'type': 'link_correction',
@@ -61,17 +77,50 @@ class FilesystemManager:
                     'old': old_link,
                     'new': new_link,
                     'reason': correction.reason,
-                    'action': correction.action
+                    'action': correction.action,
+                    'line_before': line_before,
+                    'line_after': line_after
                 }
                 self.operations.append(operation)
                 self.changes_made += 1
+            else:
+                if logger:
+                    logger.log_warning(f"Link '{old_link}' not found at line {line_num + 1} in {filepath.name}")
+            
+            result = {
+                'line_number': line_num + 1,
+                'old_link': old_link,
+                'new_link': new_link if correction_success else None,
+                'action': correction.action,
+                'success': correction_success,
+                'line_before': line_before,
+                'line_after': lines[line_num] if correction_success else None
+            }
+            results['correction_results'].append(result)
+            
+            if logger:
+                logger.log_correction_attempt(
+                    str(filepath),
+                    {
+                        'original_link': correction.original_link.model_dump(),
+                        'suggested_target': correction.suggested_target,
+                        'action': correction.action,
+                        'reason': correction.reason
+                    },
+                    correction_success,
+                    line_before,
+                    lines[line_num] if correction_success else None
+                )
+        
+        results['success'] = True
+        results['modified'] = modified
+        results['corrections_applied'] = corrections_applied
         
         if modified and not self.dry_run:
             with open(filepath, 'w', encoding='utf-8') as f:
                 f.write('\n'.join(lines))
-            return True
         
-        return modified
+        return results
 
     def merge_pages(self, source_files: List[Path], target_file: Path, 
                    page_contents: List[str]) -> bool:
@@ -108,7 +157,7 @@ class FilesystemManager:
             return False
         
         if not source_file.exists():
-            print(f"Warning: Source file does not exist, cannot split: {source_file}")
+            # print(f"Warning: Source file does not exist, cannot split: {source_file}")
             return False
         
         operation = {
@@ -134,7 +183,7 @@ class FilesystemManager:
             return False
         
         if not old_path.exists():
-            print(f"Warning: Source file does not exist, cannot rename: {old_path}")
+            # print(f"Warning: Source file does not exist, cannot rename: {old_path}")
             return False
         
         operation = {
@@ -151,7 +200,7 @@ class FilesystemManager:
                 old_path.rename(new_path)
                 return True
             except OSError as e:
-                print(f"Error renaming file {old_path} to {new_path}: {e}")
+                # print(f"Error renaming file {old_path} to {new_path}: {e}")
                 return False
         
         return False
@@ -350,7 +399,7 @@ class FilesystemManager:
         
         # Check for collision
         if new_path.exists():
-            print(f"Warning: Target file already exists, skipping rename: {new_path}")
+            # print(f"Warning: Target file already exists, skipping rename: {new_path}")
             return False
         
         old_name = old_path.stem
@@ -374,8 +423,9 @@ class FilesystemManager:
         result = self.rename_page(old_path, new_path)
         
         if result:
-            print(f"  Renamed {old_path.name} to {new_path.name}")
-            if update_links and total_corrections > 0:
-                print(f"  Updated {total_corrections} links across {len(linking_pages)} pages")
+            # print(f"  Renamed {old_path.name} to {new_path.name}")
+            # if update_links and total_corrections > 0:
+            #     print(f"  Updated {total_corrections} links across {len(linking_pages)} pages")
+            pass
         
         return result

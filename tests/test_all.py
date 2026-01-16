@@ -205,7 +205,7 @@ class TestIntegration:
                 link_text="[[nonexistent page]]",
                 target_page="nonexistent page",
                 display_text=None,
-                line_number=5,
+                line_number=9,
                 context="See also [[nonexistent page]]."
             ),
             suggested_target="page1",
@@ -214,9 +214,10 @@ class TestIntegration:
             status=LinkStatus.BROKEN
         )
         
-        fs_manager.apply_link_corrections(test_wiki_dir / "page1.md", [correction])
+        result = fs_manager.apply_link_corrections(test_wiki_dir / "page1.md", [correction])
         
         assert fs_manager.dry_run is True
+        assert result is not None
         assert len(fs_manager.operations) > 0
         assert (test_wiki_dir / "page1.md").read_text() == original_content
 
@@ -233,7 +234,7 @@ class TestIntegration:
                 link_text="[[nonexistent page]]",
                 target_page="nonexistent page",
                 display_text=None,
-                line_number=5,
+                line_number=9,
                 context="See also [[nonexistent page]]."
             ),
             suggested_target="page1",
@@ -242,8 +243,8 @@ class TestIntegration:
             status=LinkStatus.BROKEN
         )
         
-        modified = fs_manager.apply_link_corrections(test_wiki_dir / "page1.md", [correction])
+        result = fs_manager.apply_link_corrections(test_wiki_dir / "page1.md", [correction])
         
-        assert modified is True
+        assert result['modified'] is True
         assert fs_manager.dry_run is False
         assert (test_wiki_dir / "page1.md").read_text() != original_content
